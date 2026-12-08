@@ -13,18 +13,41 @@ class BreakGuardStore:
     def __init__(self, database_file: Path):
         self.database_file = database_file
         self.lock = threading.RLock()
+        self._transaction = threading.local()
+        self._read_budget = threading.local()
         self.database_file.parent.mkdir(parents=True, exist_ok=True)
         self._initialize()
 
     def _connect(self):
-        connection = sqlite3.connect(self.database_file, timeout=10)
+        timeout = float(getattr(self._read_budget, "timeout", 5.0))
+        connection = sqlite3.connect(self.database_file, timeout=timeout)
         connection.row_factory = sqlite3.Row
-        connection.execute("PRAGMA journal_mode=WAL")
-        connection.execute("PRAGMA busy_timeout=5000")
+        # busy_timeout is what actually bounds a locked statement. Do not run
+        # journal_mode here: that pragma takes a write lock and makes every
+        # reader wait behind BEGIN IMMEDIATE. WAL is persisted in _initialize.
+        connection.execute(f"PRAGMA busy_timeout={max(0, int(timeout * 1000))}")
         return connection
 
     @contextmanager
+    def short_reads(self, timeout: float = 0.05):
+        """Bound sqlite waits on the calling thread, usually the Tk thread."""
+        previous = getattr(self._read_budget, "timeout", None)
+        self._read_budget.timeout = float(timeout)
+        try:
+            yield
+        finally:
+            if previous is None:
+                if hasattr(self._read_budget, "timeout"):
+                    del self._read_budget.timeout
+            else:
+                self._read_budget.timeout = previous
+
+    @contextmanager
     def _connection(self):
+        active = getattr(self._transaction, "connection", None)
+        if active is not None:
+            yield active
+            return
         connection = self._connect()
         try:
             yield connection
@@ -32,8 +55,20 @@ class BreakGuardStore:
         finally:
             connection.close()
 
+    @contextmanager
+    def atomic_write(self):
+        """Keep a desktop action and its outbox events in the same commit."""
+        with self.lock, self._connection() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._transaction.connection = connection
+            try:
+                yield
+            finally:
+                del self._transaction.connection
+
     def _initialize(self) -> None:
         with self.lock, self._connection() as connection:
+            connection.execute("PRAGMA journal_mode=WAL")
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS runtime_state (
                     key TEXT PRIMARY KEY,
@@ -131,7 +166,7 @@ class BreakGuardStore:
             )
 
     def load_runtime_state(self, key: str) -> dict | None:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             row = connection.execute("SELECT value_json FROM runtime_state WHERE key = ?", (key,)).fetchone()
         return json.loads(row[0]) if row else None
 
@@ -184,7 +219,7 @@ class BreakGuardStore:
             )
 
     def daily_study_summary(self, session_date: str) -> dict:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT COUNT(*) AS session_count, COALESCE(SUM(duration_seconds),0) AS study_seconds FROM study_sessions WHERE session_date = ?",
                 (session_date,),
@@ -192,7 +227,7 @@ class BreakGuardStore:
         return {"session_count": int(row[0]), "study_seconds": int(row[1])}
 
     def daily_study_breakdown(self, session_date: str) -> list[dict]:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 """SELECT project_id,project_name,COUNT(*) AS session_count,
                     COALESCE(SUM(duration_seconds),0) AS study_seconds
@@ -226,7 +261,7 @@ class BreakGuardStore:
             connection.execute("DELETE FROM study_day_closures WHERE session_date = ?", (session_date,))
 
     def study_day_closure(self, session_date: str) -> dict | None:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT session_date,ended_at FROM study_day_closures WHERE session_date = ?",
                 (session_date,),
@@ -257,7 +292,7 @@ class BreakGuardStore:
         return [str(row["session_date"]) for row in rows]
 
     def next_study_sequence(self, session_date: str) -> int:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT COALESCE(MAX(sequence_number),0)+1 FROM study_sessions WHERE session_date = ?",
                 (session_date,),
@@ -265,7 +300,7 @@ class BreakGuardStore:
         return max(1, int(row[0]))
 
     def list_daily_study_sessions(self, session_date: str) -> list[dict]:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             rows = connection.execute(
                 "SELECT session_id,sequence_number,project_id,project_name,started_at,ended_at,duration_seconds FROM study_sessions WHERE session_date = ? ORDER BY sequence_number,started_at",
                 (session_date,),
@@ -273,7 +308,7 @@ class BreakGuardStore:
         return [dict(row) for row in rows]
 
     def study_session(self, session_id: str) -> dict | None:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT session_id,session_date,sequence_number,project_id,project_name,started_at,ended_at,duration_seconds FROM study_sessions WHERE session_id = ?",
                 (str(session_id),),
@@ -310,7 +345,7 @@ class BreakGuardStore:
         return record
 
     def daily_study_state(self, session_date: str) -> dict:
-        with self.lock, self._connection() as connection:
+        with self._connection() as connection:
             row = connection.execute(
                 "SELECT paused_label,selected_project_id,last_lag_project_id,last_lag_at,pause_started_at,last_pause_started_at,last_pause_ended_at FROM daily_study_state WHERE session_date = ?",
                 (session_date,),
@@ -326,8 +361,8 @@ class BreakGuardStore:
         }
 
     def update_daily_study_state(self, session_date: str, **changes) -> None:
-        current = {**self.daily_study_state(session_date), **changes}
         with self.lock, self._connection() as connection:
+            current = {**self.daily_study_state(session_date), **changes}
             connection.execute(
                 "INSERT INTO daily_study_state(session_date,paused_label,selected_project_id,last_lag_project_id,last_lag_at,pause_started_at,last_pause_started_at,last_pause_ended_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(session_date) DO UPDATE SET paused_label=excluded.paused_label,selected_project_id=excluded.selected_project_id,last_lag_project_id=excluded.last_lag_project_id,last_lag_at=excluded.last_lag_at,pause_started_at=excluded.pause_started_at,last_pause_started_at=excluded.last_pause_started_at,last_pause_ended_at=excluded.last_pause_ended_at,updated_at=excluded.updated_at",
                 (
@@ -366,14 +401,14 @@ class BreakGuardStore:
             connection.execute(
                 """UPDATE event_outbox
                 SET status='pending',attempt_count=?,next_attempt_at=?,last_error=?
-                WHERE event_id=?""",
+                WHERE event_id=? AND status='pending'""",
                 (attempts, time.time() + delay_seconds, error[:500], event_id),
             )
 
     def mark_failed(self, event_id: str, error: str) -> None:
         with self.lock, self._connection() as connection:
             connection.execute(
-                "UPDATE event_outbox SET status='failed',attempt_count=attempt_count+1,last_error=? WHERE event_id=?",
+                "UPDATE event_outbox SET status='failed',attempt_count=attempt_count+1,last_error=? WHERE event_id=? AND status='pending'",
                 (error[:500], event_id),
             )
 

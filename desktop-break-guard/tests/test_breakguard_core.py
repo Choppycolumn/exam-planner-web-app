@@ -59,6 +59,48 @@ class BreakGuardCoreTests(unittest.TestCase):
         self.assertEqual(tray.retry_seconds, 1.0)
         self.assertEqual(tray.action_queue.get_nowait(), "tray_ready")
 
+    def test_tray_can_show_main_window_if_windows_denies_menu_focus(self):
+        from breakguard_tray import WindowsTrayIcon
+
+        tray = WindowsTrayIcon.__new__(WindowsTrayIcon)
+        tray.menu_open = False
+        tray.hwnd = 100
+        tray.action_queue = queue.Queue()
+        tray.win32con = SimpleNamespace(MF_STRING=0, MF_SEPARATOR=1)
+        tray.win32gui = SimpleNamespace(
+            error=OSError, CreatePopupMenu=Mock(return_value=200),
+            AppendMenu=Mock(), GetCursorPos=Mock(return_value=(10, 20)),
+            SetForegroundWindow=Mock(side_effect=OSError("foreground denied")),
+            TrackPopupMenu=Mock(), DestroyMenu=Mock(),
+        )
+
+        tray._show_menu()
+
+        self.assertEqual(tray.action_queue.get_nowait(), "show")
+        tray.win32gui.TrackPopupMenu.assert_not_called()
+        tray.win32gui.DestroyMenu.assert_called_once_with(200)
+        self.assertFalse(tray.menu_open)
+
+    def test_tray_click_defers_the_menu_outside_the_shell_callback(self):
+        from breakguard_tray import WM_TRAY_MENU, WindowsTrayIcon
+
+        tray = WindowsTrayIcon.__new__(WindowsTrayIcon)
+        tray.menu_open = False
+        tray.menu_pending = False
+        tray.hwnd = 100
+        tray.action_queue = queue.Queue()
+        tray.win32con = SimpleNamespace(WM_LBUTTONDBLCLK=0x0203, WM_RBUTTONUP=0x0205, WM_CONTEXTMENU=0x007B)
+        tray.win32gui = SimpleNamespace(PostMessage=Mock())
+        tray._show_menu = Mock()
+
+        tray._on_notify(0, 0, 0, 0x0205)
+        tray._on_notify(0, 0, 0, 0x007B)
+
+        tray._show_menu.assert_not_called()
+        tray.win32gui.PostMessage.assert_called_once_with(100, WM_TRAY_MENU, 0, 0)
+        self.assertTrue(tray._on_deferred_menu(100, WM_TRAY_MENU, 0, 0))
+        tray._show_menu.assert_called_once_with()
+
     def test_taskbar_recreation_reregisters_the_tray_icon(self):
         from breakguard_tray import WindowsTrayIcon
 
@@ -157,7 +199,8 @@ class BreakGuardCoreTests(unittest.TestCase):
             "previous_date": "2026-08-10",
             "current_date": "2026-08-11",
             "closed_dates": ["2026-08-10"],
-        }))
+        }), rollover_initialized=False)
+        app._save = lambda persist, saved: saved(persist(app.planner, None))
         app.store = SimpleNamespace(cancel_schedule_lag_events_before=Mock(return_value=1))
         app.fullscreen_kind = "lag"
         app.hide_fullscreen = Mock()

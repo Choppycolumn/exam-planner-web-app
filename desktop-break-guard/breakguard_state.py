@@ -24,6 +24,7 @@ class BreakSession:
     started_at: float
     started_iso: str
     deadline_at: float
+    access_eligible: bool = False
     warning_sent: bool = False
     unfocused_recorded: bool = False
 
@@ -37,9 +38,9 @@ class BreakStateMachine:
         raw = self.store.load_session()
         self.session = BreakSession(**raw) if raw else None
 
-    def start(self, now: float | None = None) -> BreakSession:
+    def start(self, now: float | None = None, *, access_eligible: bool = False) -> BreakSession:
         now = now if now is not None else time.time()
-        self.session = BreakSession(uuid.uuid4().hex, now, utc_iso(now), now + self.break_seconds)
+        self.session = BreakSession(uuid.uuid4().hex, now, utc_iso(now), now + self.break_seconds, access_eligible)
         self._save()
         return self.session
 

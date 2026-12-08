@@ -9,6 +9,7 @@ from pathlib import Path
 from breakguard_logging import log_error, logger
 
 WM_TRAYICON = 0x8000 + 42
+WM_TRAY_MENU = 0x8000 + 44
 TRAY_ICON_ID = 1
 INITIAL_RETRY_SECONDS = 1.0
 MAX_RETRY_SECONDS = 30.0
@@ -30,6 +31,8 @@ class WindowsTrayIcon:
         self.retry_timer = None
         self.retry_seconds = INITIAL_RETRY_SECONDS
         self.failure_count = 0
+        self.menu_open = False
+        self.menu_pending = False
         if sys.platform.startswith("win"):
             self.thread = threading.Thread(target=self._run, name="BreakGuardTray", daemon=True)
             self.thread.start()
@@ -55,6 +58,7 @@ class WindowsTrayIcon:
                 win32con.WM_CLOSE: self._on_close,
                 win32con.WM_COMMAND: self._on_command,
                 WM_TRAYICON: self._on_notify,
+                WM_TRAY_MENU: self._on_deferred_menu,
                 self.taskbar_created_message: self._on_taskbar_created,
                 self.retry_message: self._on_retry,
             }
@@ -187,13 +191,30 @@ class WindowsTrayIcon:
             if event == self.win32con.WM_LBUTTONDBLCLK:
                 self.action_queue.put("toggle")
             elif event in (
-                self.win32con.WM_RBUTTONDOWN,
                 self.win32con.WM_RBUTTONUP,
                 self.win32con.WM_CONTEXTMENU,
             ):
-                self._show_menu()
+                # Explorer delivers this callback with SendMessage. Opening the
+                # menu here deadlocks that SendMessage against TrackPopupMenu.
+                self._defer_menu()
         except Exception as exc:
             log_error("tray notification failed", exc)
+        return True
+
+    def _defer_menu(self) -> None:
+        if self.menu_pending or self.menu_open or not self.hwnd:
+            return
+        self.menu_pending = True
+        try:
+            self.win32gui.PostMessage(self.hwnd, WM_TRAY_MENU, 0, 0)
+        except Exception as exc:
+            self.menu_pending = False
+            log_error("tray menu defer failed", exc)
+            self.action_queue.put("show")
+
+    def _on_deferred_menu(self, _hwnd, _msg, _wparam, _lparam):
+        self.menu_pending = False
+        self._show_menu()
         return True
 
     def _on_command(self, _hwnd, _msg, wparam, _lparam):
@@ -227,6 +248,9 @@ class WindowsTrayIcon:
         return True
 
     def _show_menu(self) -> None:
+        if self.menu_open:
+            return
+        self.menu_open = True
         menu = None
         try:
             menu = self.win32gui.CreatePopupMenu()
@@ -241,7 +265,12 @@ class WindowsTrayIcon:
             self.win32gui.AppendMenu(menu, self.win32con.MF_SEPARATOR, 0, "")
             self.win32gui.AppendMenu(menu, self.win32con.MF_STRING, 105, "退出程序")
             x, y = self.win32gui.GetCursorPos()
-            self.win32gui.SetForegroundWindow(self.hwnd)
+            try:
+                self.win32gui.SetForegroundWindow(self.hwnd)
+            except self.win32gui.error as exc:
+                log_error("tray menu activation failed; showing the main window", exc)
+                self.action_queue.put("show")
+                return
             self.win32gui.TrackPopupMenu(
                 menu,
                 self.win32con.TPM_LEFTALIGN | self.win32con.TPM_RIGHTBUTTON,
@@ -253,6 +282,7 @@ class WindowsTrayIcon:
             )
             self.win32gui.PostMessage(self.hwnd, 0, 0, 0)
         finally:
+            self.menu_open = False
             if menu is not None:
                 self.win32gui.DestroyMenu(menu)
 

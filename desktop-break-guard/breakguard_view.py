@@ -125,7 +125,7 @@ class ViewMixin:
         return max(1, (project_count + 1) // 2)
     def preferred_height(self) -> int:
         return max(586, 640 + (self.schedule_rows - 2) * 54)
-    def draw_schedule(self) -> None:
+    def draw_schedule(self, summary: dict | None = None) -> None:
         if self.canvas is None:
             return
         self.canvas.delete("schedule_dynamic")
@@ -135,7 +135,7 @@ class ViewMixin:
             return
         gap = 10
         tile_width = max(120, (self.width - 66) // 2)
-        selected_project_id = self.planner.selected_project_id(self.project_ids())
+        selected_project_id = int(summary["selected_project_id"]) if summary is not None else self.planner.selected_project_id(self.project_ids())
         for index, project in enumerate(projects):
             row, column = divmod(index, 2)
             x, y = 28 + column * (tile_width + gap), 226 + row * 54
@@ -208,7 +208,7 @@ class ViewMixin:
             return
         primary.set_palette(LIQUID.accent, LIQUID.accent_hover, LIQUID.accent_pressed, "#ffffff")
     def update_progress(self) -> dict:
-        summary = self.planner.summary(available_project_ids=self.project_ids())
+        summary = self.planner.summary_for_display(available_project_ids=self.project_ids())
         if self.canvas is None:
             return summary
         study_minutes = summary["study_seconds"] // 60
@@ -219,7 +219,7 @@ class ViewMixin:
         self.canvas.delete("progress_fill")
         width = max(1, int(self.progress_track_width * summary["progress"]))
         self.progress_bar = rounded_rect(self.canvas, 46, 149, 46 + width, 157, 4, fill=LIQUID.accent, outline="", tags="progress_fill")
-        self.draw_schedule()
+        self.draw_schedule(summary)
         return summary
     @staticmethod
     def format_minutes(minutes: int) -> str:
@@ -359,11 +359,13 @@ class ViewMixin:
 
     def refresh_break_view(self, snapshot: dict) -> None:
         if snapshot["remaining"] > 0:
-            self.set_timer(fmt_seconds(snapshot["remaining"]), "课间休息中，到时会全屏提醒")
+            access_note = "抖音持续限制" if self.web_access.blocked else "抖音限制未生效"
+            self.set_timer(fmt_seconds(snapshot["remaining"]), f"课间休息 · {access_note}")
             self.set_tone("running")
             label = "提前结束休息"
         else:
-            self.set_timer(f"+{fmt_seconds(snapshot['overtime'])}", "休息已结束，请回来")
+            access_note = "抖音持续限制" if self.web_access.blocked else "抖音限制未生效"
+            self.set_timer(f"+{fmt_seconds(snapshot['overtime'])}", f"休息已结束 · {access_note}")
             self.set_tone("warning")
             label = "结束休息"
         if self.canvas is not None:
