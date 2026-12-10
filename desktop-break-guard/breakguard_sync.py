@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import queue
 import ssl
+import sqlite3
 import threading
 import time
 import urllib.error
@@ -46,7 +47,12 @@ class SyncWorker:
                 self.next_config_pull_at = 0.0
             if time.time() >= self.next_config_pull_at:
                 self._pull_schedule_config()
-            if not self._deliver_next_event():
+            try:
+                delivered = self._deliver_next_event()
+            except sqlite3.OperationalError as exc:
+                log_error("Sync database operation failed; will retry", exc)
+                delivered = False
+            if not delivered:
                 self.wake_event.wait(2)
                 self.wake_event.clear()
 

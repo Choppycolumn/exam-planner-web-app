@@ -9,6 +9,7 @@ from pathlib import Path
 from breakguard_logging import log_error, logger
 
 WM_TRAYICON = 0x8000 + 42
+WM_TRAY_MENU = 0x8000 + 44
 TRAY_ICON_ID = 1
 INITIAL_RETRY_SECONDS = 1.0
 MAX_RETRY_SECONDS = 30.0
@@ -30,6 +31,9 @@ class WindowsTrayIcon:
         self.retry_timer = None
         self.retry_seconds = INITIAL_RETRY_SECONDS
         self.failure_count = 0
+        self.menu_open = False
+        self.menu_pending = False
+        self._registering = False
         if sys.platform.startswith("win"):
             self.thread = threading.Thread(target=self._run, name="BreakGuardTray", daemon=True)
             self.thread.start()
@@ -55,6 +59,7 @@ class WindowsTrayIcon:
                 win32con.WM_CLOSE: self._on_close,
                 win32con.WM_COMMAND: self._on_command,
                 WM_TRAYICON: self._on_notify,
+                WM_TRAY_MENU: self._on_deferred_menu,
                 self.taskbar_created_message: self._on_taskbar_created,
                 self.retry_message: self._on_retry,
             }
@@ -98,11 +103,51 @@ class WindowsTrayIcon:
             "Exam Planner 休息守护",
         )
 
+    def _shell_icon(self, message, data=None) -> None:
+        self.win32gui.Shell_NotifyIcon(message, self._notify_data() if data is None else data)
+
+    def _install_tray_icon(self) -> None:
+        """NIM_ADD fails with E_FAIL when the icon is already in the tray.
+
+        Retrying ADD forever leaves `available` false, so tray clicks do
+        nothing even though an icon may still be on screen. MODIFY reuses it.
+        """
+        gui = self.win32gui
+        add = getattr(gui, "NIM_ADD", 0)
+        modify = getattr(gui, "NIM_MODIFY", 1)
+        delete = getattr(gui, "NIM_DELETE", 2)
+        try:
+            self._shell_icon(add)
+            return
+        except Exception:
+            pass
+        try:
+            self._shell_icon(modify)
+            return
+        except Exception:
+            pass
+        try:
+            self._shell_icon(delete, (self.hwnd, TRAY_ICON_ID))
+        except Exception:
+            pass
+        self._shell_icon(add)
+
     def _register_icon(self) -> bool:
         if self.stop_event.is_set() or not self.hwnd:
             return False
+        if getattr(self, "_registering", False):
+            return self.available
+        self._registering = True
         try:
-            self.win32gui.Shell_NotifyIcon(self.win32gui.NIM_ADD, self._notify_data())
+            try:
+                self._install_tray_icon()
+            except Exception as exc:
+                self.available = False
+                self.error = str(exc)
+                self.failure_count += 1
+                if self.failure_count == 1 or self.failure_count % 10 == 0:
+                    log_error("system tray registration failed; retry scheduled", exc)
+                return False
             try:
                 self.win32gui.Shell_NotifyIcon(
                     self.win32gui.NIM_SETVERSION,
@@ -124,13 +169,8 @@ class WindowsTrayIcon:
                     logger.info("system tray registered")
                 self.action_queue.put("tray_ready")
             return True
-        except Exception as exc:
-            self.available = False
-            self.error = str(exc)
-            self.failure_count += 1
-            if self.failure_count == 1 or self.failure_count % 10 == 0:
-                log_error("system tray registration failed; retry scheduled", exc)
-            return False
+        finally:
+            self._registering = False
 
     def _schedule_retry(self) -> None:
         if self.stop_event.is_set() or not self.hwnd:
@@ -161,9 +201,10 @@ class WindowsTrayIcon:
         return True
 
     def _on_taskbar_created(self, _hwnd, _msg, _wparam, _lparam):
+        # TaskbarCreated is a broadcast. Shell_NotifyIcon inside that callback
+        # stalls this thread, so tray clicks are lost until Explorer answers.
         self.available = False
-        if not self._register_icon():
-            self._schedule_retry()
+        self._post_retry()
         return True
 
     def _load_icon(self):
@@ -187,13 +228,30 @@ class WindowsTrayIcon:
             if event == self.win32con.WM_LBUTTONDBLCLK:
                 self.action_queue.put("toggle")
             elif event in (
-                self.win32con.WM_RBUTTONDOWN,
                 self.win32con.WM_RBUTTONUP,
                 self.win32con.WM_CONTEXTMENU,
             ):
-                self._show_menu()
+                # Explorer delivers this callback with SendMessage. Opening the
+                # menu here deadlocks that SendMessage against TrackPopupMenu.
+                self._defer_menu()
         except Exception as exc:
             log_error("tray notification failed", exc)
+        return True
+
+    def _defer_menu(self) -> None:
+        if self.menu_pending or self.menu_open or not self.hwnd:
+            return
+        self.menu_pending = True
+        try:
+            self.win32gui.PostMessage(self.hwnd, WM_TRAY_MENU, 0, 0)
+        except Exception as exc:
+            self.menu_pending = False
+            log_error("tray menu defer failed", exc)
+            self.action_queue.put("show")
+
+    def _on_deferred_menu(self, _hwnd, _msg, _wparam, _lparam):
+        self.menu_pending = False
+        self._show_menu()
         return True
 
     def _on_command(self, _hwnd, _msg, wparam, _lparam):
@@ -227,6 +285,9 @@ class WindowsTrayIcon:
         return True
 
     def _show_menu(self) -> None:
+        if self.menu_open:
+            return
+        self.menu_open = True
         menu = None
         try:
             menu = self.win32gui.CreatePopupMenu()
@@ -241,7 +302,12 @@ class WindowsTrayIcon:
             self.win32gui.AppendMenu(menu, self.win32con.MF_SEPARATOR, 0, "")
             self.win32gui.AppendMenu(menu, self.win32con.MF_STRING, 105, "退出程序")
             x, y = self.win32gui.GetCursorPos()
-            self.win32gui.SetForegroundWindow(self.hwnd)
+            try:
+                self.win32gui.SetForegroundWindow(self.hwnd)
+            except self.win32gui.error as exc:
+                log_error("tray menu activation failed; showing the main window", exc)
+                self.action_queue.put("show")
+                return
             self.win32gui.TrackPopupMenu(
                 menu,
                 self.win32con.TPM_LEFTALIGN | self.win32con.TPM_RIGHTBUTTON,
@@ -253,6 +319,7 @@ class WindowsTrayIcon:
             )
             self.win32gui.PostMessage(self.hwnd, 0, 0, 0)
         finally:
+            self.menu_open = False
             if menu is not None:
                 self.win32gui.DestroyMenu(menu)
 

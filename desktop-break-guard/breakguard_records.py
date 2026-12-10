@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 from datetime import datetime, timedelta
 from tkinter import BOTH, Canvas, Entry, StringVar, Toplevel, messagebox
 
@@ -231,14 +232,22 @@ class StudyHistoryDialog:
         self.canvas.create_text(230, 121, text=date_label, fill=LIQUID.text_primary, font=("Segoe UI Variable Display", 12, "bold"))
         self.canvas.create_text(230, 137, text=self.selected_date, fill=LIQUID.text_tertiary, font=("Microsoft YaHei UI", 7))
 
-        records = self.store.list_daily_study_sessions(self.selected_date)
+        records_busy = False
+        try:
+            with self.store.short_reads(0.25):
+                records = self.store.list_daily_study_sessions(self.selected_date)
+        except sqlite3.OperationalError:
+            records = []
+            records_busy = True
         page_count = max(1, (len(records) + self.PAGE_SIZE - 1) // self.PAGE_SIZE)
         self.page = max(0, min(self.page, page_count - 1))
         visible = records[self.page * self.PAGE_SIZE:(self.page + 1) * self.PAGE_SIZE]
         if not visible:
             rounded_rect(self.canvas, 28, 164, 432, 520, LIQUID.radius_lg, fill=LIQUID.panel_bg_inner, outline=LIQUID.panel_border_soft, width=1)
-            self.canvas.create_text(230, 321, text="这一天还没有已完成的学习记录", fill=LIQUID.text_secondary, font=("Microsoft YaHei UI", 10, "bold"))
-            self.canvas.create_text(230, 350, text="正在进行的课程结束后会出现在这里", fill=LIQUID.text_tertiary, font=("Microsoft YaHei UI", 8))
+            empty_title = "本地数据库正忙，请稍后再翻这一天" if records_busy else "这一天还没有已完成的学习记录"
+            empty_note = "正在写入的记录会在保存完成后出现" if records_busy else "正在进行的课程结束后会出现在这里"
+            self.canvas.create_text(230, 321, text=empty_title, fill=LIQUID.text_secondary, font=("Microsoft YaHei UI", 10, "bold"))
+            self.canvas.create_text(230, 350, text=empty_note, fill=LIQUID.text_tertiary, font=("Microsoft YaHei UI", 8))
         else:
             for index, record in enumerate(visible):
                 self._record_row(164 + index * 61, record)
@@ -273,8 +282,8 @@ class StudyHistoryDialog:
             maximum_minutes=24 * 60,
         )
         result = dialog.wait()
-        if result is not None and self.on_update(str(record["session_id"]), result):
-            self.draw()
+        if result is not None:
+            self.on_update(str(record["session_id"]), result)
 
     def delete_record(self, record: dict) -> None:
         confirmed = messagebox.askyesno(
@@ -282,8 +291,8 @@ class StudyHistoryDialog:
             f"确定删除 {record['project_name']} 的 {format_session_minutes(record['duration_seconds'])} 记录吗？\n\n网站中的对应时长也会同步扣减。",
             parent=self.window,
         )
-        if confirmed and self.on_delete(str(record["session_id"])):
-            self.draw()
+        if confirmed:
+            self.on_delete(str(record["session_id"]))
 
     def change_date(self, delta: int) -> None:
         current = datetime.strptime(self.selected_date, "%Y-%m-%d")

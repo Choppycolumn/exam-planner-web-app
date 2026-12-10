@@ -38,16 +38,18 @@ def saved_window_size(saved: str, minimum_width: int, minimum_height: int) -> tu
 
 
 def bring_to_front(window) -> None:
+    """Raise a Tk window without a synchronous foreground steal.
+
+    ``focus_force``, ``SetForegroundWindow`` and ``MessageBeep`` run on the
+    calling thread and do not return while the session is locked or the
+    foreground lock is held. The break overlay calls this from the Tk tick,
+    so those calls freeze the button the user has to press. Topmost plus
+    ``lift`` is enough to keep the overlay visible and still pumps events.
+    """
     try:
         window.deiconify()
         window.lift()
-        window.focus_force()
         window.attributes("-topmost", True)
-        if IS_WINDOWS:
-            hwnd = ctypes.windll.user32.GetParent(window.winfo_id()) or window.winfo_id()
-            ctypes.windll.user32.ShowWindow(hwnd, 5)
-            ctypes.windll.user32.SetForegroundWindow(hwnd)
-            ctypes.windll.user32.MessageBeep(0xFFFFFFFF)
     except Exception as exc:
         log_error("bring window to front failed", exc)
 

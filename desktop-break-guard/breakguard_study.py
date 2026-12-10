@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import sqlite3
 import time
 import uuid
 from dataclasses import asdict, dataclass, field
@@ -33,6 +34,8 @@ class StudyPlanner:
         self.session = self._restore_session(self.store.load_study_session())
         self.observed_date = local_date()
         self.rollover_initialized = False
+        self._display_summary: dict | None = None
+        self._summary_backoff_until = 0.0
 
     def configure(self, break_minutes: int, lag_grace_minutes: int, lag_repeat_minutes: int, daily_target_minutes: int) -> None:
         self.break_minutes = max(1, min(60, int(break_minutes)))
@@ -244,6 +247,70 @@ class StudyPlanner:
             "day_ended": bool(closure),
             "day_ended_at": float(closure["ended_at"]) if closure else None,
             "project_breakdown": project_breakdown,
+        }
+
+    def summary_for_display(self, now: float | None = None, available_project_ids: list[int] | None = None) -> dict:
+        """Paint path. A locked database must not stall the Tk thread."""
+        now_mono = time.monotonic()
+        if now_mono < self._summary_backoff_until:
+            if self._display_summary is not None:
+                return self._with_live_elapsed(self._display_summary, now)
+            return self._memory_summary(now, available_project_ids)
+        try:
+            with self.store.short_reads(0.05):
+                summary = self.summary(now, available_project_ids)
+        except sqlite3.OperationalError:
+            self._summary_backoff_until = now_mono + 2.0
+            if self._display_summary is not None:
+                return self._with_live_elapsed(self._display_summary, now)
+            return self._memory_summary(now, available_project_ids)
+        self._display_summary = summary
+        return summary
+
+    def cached_summary(self, available_project_ids: list[int] | None = None, now: float | None = None) -> dict:
+        """In-memory paint data. Never opens SQLite."""
+        if self._display_summary is not None:
+            return self._with_live_elapsed(self._display_summary, now)
+        return self._memory_summary(now, available_project_ids)
+
+    def publish_summary(self, summary: dict) -> None:
+        self._display_summary = dict(summary)
+        self._summary_backoff_until = 0.0
+
+    def _with_live_elapsed(self, summary: dict, now: float | None) -> dict:
+        now = time.time() if now is None else now
+        if not self.session or self.session.session_date != summary.get("date"):
+            return summary
+        stored = int(summary.get("stored_study_seconds") or 0)
+        study_seconds = stored + self.study_elapsed(now)
+        target = max(1, int(summary.get("target_seconds") or self.daily_target_minutes * 60))
+        return {
+            **summary,
+            "study_seconds": study_seconds,
+            "progress": min(1.0, study_seconds / target),
+            "completion_percent": round((study_seconds / target) * 100, 1),
+        }
+
+    def _memory_summary(self, now: float | None, available_project_ids: list[int] | None) -> dict:
+        now = time.time() if now is None else now
+        active = self.study_elapsed(now) if self.session and self.session.session_date == local_date(now) else 0
+        target = self.daily_target_minutes * 60
+        selected = self.session.project_id if self.session else (available_project_ids[0] if available_project_ids else 0)
+        return {
+            "date": local_date(now),
+            "session_count": 0,
+            "study_seconds": active,
+            "stored_study_seconds": 0,
+            "target_minutes": self.daily_target_minutes,
+            "target_seconds": target,
+            "progress": min(1.0, active / target) if target else 0.0,
+            "completion_percent": round((active / target) * 100, 1) if target else 0.0,
+            "selected_project_id": int(selected or 0),
+            "paused_label": "",
+            "day_ended": False,
+            "day_ended_at": None,
+            "project_breakdown": [],
+            "stale": True,
         }
 
     def end_day(self, now: float | None = None, available_project_ids: list[int] | None = None) -> dict:

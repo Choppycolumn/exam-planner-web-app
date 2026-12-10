@@ -125,57 +125,86 @@ class ViewMixin:
         return max(1, (project_count + 1) // 2)
     def preferred_height(self) -> int:
         return max(586, 640 + (self.schedule_rows - 2) * 54)
-    def draw_schedule(self) -> None:
+    def draw_schedule(self, summary: dict | None = None) -> None:
         if self.canvas is None:
             return
-        self.canvas.delete("schedule_dynamic")
+        if summary is None:
+            summary = self.planner.cached_summary(self.project_ids()) if hasattr(self.planner, "cached_summary") else self.planner.summary_for_display(available_project_ids=self.project_ids())
         projects = self.config.available_projects[:12]
+        signature = (self.width, tuple((int(project.get("id", 0)), str(project.get("name") or "")) for project in projects))
+        items = getattr(self, "_schedule_items", None)
+        missing = items is None or any(project_id not in items for project_id, _name in signature[1])
+        if signature != getattr(self, "_schedule_signature", None) or missing:
+            self._build_schedule(summary, projects)
+            self._schedule_signature = signature
+            return
+        self._paint_schedule(summary, projects)
+
+    def _schedule_tile(self, project: dict, summary: dict) -> dict:
+        selected_project_id = int(summary.get("selected_project_id") or 0)
+        active = bool(self.planner.session and int(self.planner.session.project_id) == int(project["id"]))
+        selected = int(project["id"]) == selected_project_id
+        return {
+            "active": active,
+            "selected": selected,
+            "fill": LIQUID.accent_soft if active or selected else LIQUID.control_bg,
+            "foreground": LIQUID.accent if active or selected else LIQUID.text_primary,
+            "outline": LIQUID.accent if active or selected else LIQUID.panel_border_soft,
+            "marker": "●" if active else "✓" if selected else "",
+            "state": "学习中" if active else "当前课程" if selected else "点击选择",
+            "name": (project.get("name") or "未命名课程")[:10],
+            "pressed": LIQUID.control_pressed if not active and not selected else LIQUID.accent_border,
+        }
+
+    def _build_schedule(self, summary: dict, projects: list) -> None:
+        self.canvas.delete("schedule_dynamic")
+        self._schedule_items = {}
         if not projects:
             self.canvas.create_text(28, 247, anchor="w", text="等待从网站同步学习项目", fill=LIQUID.text_tertiary, font=("Microsoft YaHei UI", 9), tags="schedule_dynamic")
             return
         gap = 10
         tile_width = max(120, (self.width - 66) // 2)
-        selected_project_id = self.planner.selected_project_id(self.project_ids())
         for index, project in enumerate(projects):
             row, column = divmod(index, 2)
             x, y = 28 + column * (tile_width + gap), 226 + row * 54
-            active = bool(self.planner.session and int(self.planner.session.project_id) == int(project["id"]))
-            selected = int(project["id"]) == selected_project_id
-            fill = LIQUID.accent_soft if active or selected else LIQUID.control_bg
-            foreground = LIQUID.accent if active or selected else LIQUID.text_primary
-            marker = "●" if active else "✓" if selected else ""
+            visual = self._schedule_tile(project, summary)
             project_tag = f"project_slot_{project['id']}"
             tags = ("schedule_dynamic", project_tag)
-            project_name = (project.get("name") or "未命名课程")[:10]
-            rounded_rect(
+            surface = rounded_rect(
                 self.canvas, x, y, x + tile_width, y + 46, LIQUID.radius_md,
-                fill=fill,
-                outline=LIQUID.accent if active or selected else LIQUID.panel_border_soft,
-                width=1,
+                fill=visual["fill"], outline=visual["outline"], width=1,
                 tags=(*tags, f"{project_tag}__surface"),
             )
-            self.canvas.create_text(x + 16, y + 23, text=marker, fill=foreground, font=("Segoe UI Variable Display", 9, "bold"), tags=tags)
-            self.canvas.create_text(x + 31, y + 16, anchor="w", text=project_name, fill=foreground, font=("Microsoft YaHei UI", 9, "bold"), tags=tags)
-            state_text = "学习中" if active else "当前课程" if selected else "点击选择"
-            self.canvas.create_text(x + 31, y + 33, anchor="w", text=state_text, fill=LIQUID.text_tertiary, font=("Microsoft YaHei UI", 7), tags=tags)
-            pressed_fill = LIQUID.control_pressed if not active and not selected else LIQUID.accent_border
+            marker = self.canvas.create_text(x + 16, y + 23, text=visual["marker"], fill=visual["foreground"], font=("Segoe UI Variable Display", 9, "bold"), tags=tags)
+            name = self.canvas.create_text(x + 31, y + 16, anchor="w", text=visual["name"], fill=visual["foreground"], font=("Microsoft YaHei UI", 9, "bold"), tags=tags)
+            state = self.canvas.create_text(x + 31, y + 33, anchor="w", text=visual["state"], fill=LIQUID.text_tertiary, font=("Microsoft YaHei UI", 7), tags=tags)
+            self._schedule_items[int(project["id"])] = {"surface": surface, "marker": marker, "name": name, "state": state}
             self.canvas.tag_bind(
                 project_tag, "<ButtonPress-1>",
-                lambda _event, surface=f"{project_tag}__surface", pressed=pressed_fill: self.canvas.itemconfigure(surface, fill=pressed),
+                lambda _event, surface=f"{project_tag}__surface", pressed=visual["pressed"]: self.canvas.itemconfigure(surface, fill=pressed),
             )
             self.canvas.tag_bind(
                 project_tag, "<ButtonRelease-1>",
-                lambda _event, project_id=int(project["id"]), surface=f"{project_tag}__surface", normal=fill: (
+                lambda _event, project_id=int(project["id"]), surface=f"{project_tag}__surface", normal=visual["fill"]: (
                     self.canvas.itemconfigure(surface, fill=normal), self.select_current_project(project_id)
                 ),
             )
             self.canvas.tag_bind(project_tag, "<Enter>", lambda _event: self.canvas.configure(cursor="hand2"))
             self.canvas.tag_bind(
                 project_tag, "<Leave>",
-                lambda _event, surface=f"{project_tag}__surface", normal=fill: (
+                lambda _event, surface=f"{project_tag}__surface", normal=visual["fill"]: (
                     self.canvas.itemconfigure(surface, fill=normal), self.canvas.configure(cursor="")
                 ),
             )
+
+    def _paint_schedule(self, summary: dict, projects: list) -> None:
+        for project in projects:
+            visual = self._schedule_tile(project, summary)
+            item = self._schedule_items[int(project["id"])]
+            self.canvas.itemconfigure(item["surface"], fill=visual["fill"], outline=visual["outline"])
+            self.canvas.itemconfigure(item["marker"], text=visual["marker"], fill=visual["foreground"])
+            self.canvas.itemconfigure(item["name"], text=visual["name"], fill=visual["foreground"])
+            self.canvas.itemconfigure(item["state"], text=visual["state"])
     def add_button(self, x, y, width, height, text, tag, command, fill, foreground, primary=False) -> None:
         visual = LiquidPainter(self.canvas).button(x, y, width, height, text, tag, fill, foreground, primary=primary)
         visual["label"] = f"{tag}__label"
@@ -208,7 +237,7 @@ class ViewMixin:
             return
         primary.set_palette(LIQUID.accent, LIQUID.accent_hover, LIQUID.accent_pressed, "#ffffff")
     def update_progress(self) -> dict:
-        summary = self.planner.summary(available_project_ids=self.project_ids())
+        summary = self.planner.cached_summary(self.project_ids()) if hasattr(self.planner, "cached_summary") else self.planner.summary_for_display(available_project_ids=self.project_ids())
         if self.canvas is None:
             return summary
         study_minutes = summary["study_seconds"] // 60
@@ -219,7 +248,7 @@ class ViewMixin:
         self.canvas.delete("progress_fill")
         width = max(1, int(self.progress_track_width * summary["progress"]))
         self.progress_bar = rounded_rect(self.canvas, 46, 149, 46 + width, 157, 4, fill=LIQUID.accent, outline="", tags="progress_fill")
-        self.draw_schedule()
+        self.draw_schedule(summary)
         return summary
     @staticmethod
     def format_minutes(minutes: int) -> str:
@@ -359,11 +388,13 @@ class ViewMixin:
 
     def refresh_break_view(self, snapshot: dict) -> None:
         if snapshot["remaining"] > 0:
-            self.set_timer(fmt_seconds(snapshot["remaining"]), "课间休息中，到时会全屏提醒")
+            access_note = "抖音持续限制" if self.web_access.blocked else "抖音限制未生效"
+            self.set_timer(fmt_seconds(snapshot["remaining"]), f"课间休息 · {access_note}")
             self.set_tone("running")
             label = "提前结束休息"
         else:
-            self.set_timer(f"+{fmt_seconds(snapshot['overtime'])}", "休息已结束，请回来")
+            access_note = "抖音持续限制" if self.web_access.blocked else "抖音限制未生效"
+            self.set_timer(f"+{fmt_seconds(snapshot['overtime'])}", f"休息已结束 · {access_note}")
             self.set_tone("warning")
             label = "结束休息"
         if self.canvas is not None:
