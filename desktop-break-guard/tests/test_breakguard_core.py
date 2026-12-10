@@ -47,9 +47,11 @@ class BreakGuardCoreTests(unittest.TestCase):
             NIF_MESSAGE=2,
             NIF_TIP=4,
             NIM_ADD=0,
+            NIM_MODIFY=1,
+            NIM_DELETE=2,
             NIM_SETVERSION=4,
             NOTIFYICON_VERSION_4=4,
-            Shell_NotifyIcon=Mock(side_effect=[OSError("Explorer not ready"), None, None]),
+            Shell_NotifyIcon=Mock(side_effect=[OSError("Explorer not ready")] * 4 + [None, None]),
         )
 
         self.assertFalse(tray._register_icon())
@@ -101,17 +103,52 @@ class BreakGuardCoreTests(unittest.TestCase):
         self.assertTrue(tray._on_deferred_menu(100, WM_TRAY_MENU, 0, 0))
         tray._show_menu.assert_called_once_with()
 
-    def test_taskbar_recreation_reregisters_the_tray_icon(self):
+    def test_taskbar_recreation_posts_registration_instead_of_blocking(self):
         from breakguard_tray import WindowsTrayIcon
 
         tray = WindowsTrayIcon.__new__(WindowsTrayIcon)
         tray.available = True
+        tray.hwnd = 100
+        tray.retry_message = 77
+        tray.stop_event = SimpleNamespace(is_set=lambda: False)
+        tray.win32gui = SimpleNamespace(PostMessage=Mock())
         tray._register_icon = Mock(return_value=True)
-        tray._schedule_retry = Mock()
 
         self.assertTrue(tray._on_taskbar_created(0, 0, 0, 0))
-        tray._register_icon.assert_called_once()
-        tray._schedule_retry.assert_not_called()
+        tray._register_icon.assert_not_called()
+        tray.win32gui.PostMessage.assert_called_once_with(100, 77, 0, 0)
+        self.assertFalse(tray.available)
+
+    def test_tray_add_failure_reuses_the_existing_icon(self):
+        from breakguard_tray import WindowsTrayIcon
+
+        tray = WindowsTrayIcon.__new__(WindowsTrayIcon)
+        tray.stop_event = SimpleNamespace(is_set=lambda: False)
+        tray.hwnd = 100
+        tray.hicon = 200
+        tray.available = False
+        tray.error = ""
+        tray.retry_seconds = 8.0
+        tray.failure_count = 3
+        tray._registering = False
+        tray.action_queue = queue.Queue()
+        calls = []
+
+        def shell(message, _data):
+            calls.append(message)
+            if message == 0:
+                raise OSError("NIM_ADD failed")
+
+        tray.win32gui = SimpleNamespace(
+            NIF_ICON=1, NIF_MESSAGE=2, NIF_TIP=4,
+            NIM_ADD=0, NIM_MODIFY=1, NIM_DELETE=2, NIM_SETVERSION=4, NOTIFYICON_VERSION_4=4,
+            Shell_NotifyIcon=Mock(side_effect=shell),
+        )
+
+        self.assertTrue(tray._register_icon())
+        self.assertEqual(calls, [0, 1, 4])
+        self.assertTrue(tray.available)
+        self.assertEqual(tray.action_queue.get_nowait(), "tray_ready")
 
     def test_ui_modules_import_after_split(self):
         import breakguard_app

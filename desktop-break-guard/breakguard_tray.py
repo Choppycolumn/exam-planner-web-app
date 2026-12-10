@@ -33,6 +33,7 @@ class WindowsTrayIcon:
         self.failure_count = 0
         self.menu_open = False
         self.menu_pending = False
+        self._registering = False
         if sys.platform.startswith("win"):
             self.thread = threading.Thread(target=self._run, name="BreakGuardTray", daemon=True)
             self.thread.start()
@@ -102,11 +103,51 @@ class WindowsTrayIcon:
             "Exam Planner 休息守护",
         )
 
+    def _shell_icon(self, message, data=None) -> None:
+        self.win32gui.Shell_NotifyIcon(message, self._notify_data() if data is None else data)
+
+    def _install_tray_icon(self) -> None:
+        """NIM_ADD fails with E_FAIL when the icon is already in the tray.
+
+        Retrying ADD forever leaves `available` false, so tray clicks do
+        nothing even though an icon may still be on screen. MODIFY reuses it.
+        """
+        gui = self.win32gui
+        add = getattr(gui, "NIM_ADD", 0)
+        modify = getattr(gui, "NIM_MODIFY", 1)
+        delete = getattr(gui, "NIM_DELETE", 2)
+        try:
+            self._shell_icon(add)
+            return
+        except Exception:
+            pass
+        try:
+            self._shell_icon(modify)
+            return
+        except Exception:
+            pass
+        try:
+            self._shell_icon(delete, (self.hwnd, TRAY_ICON_ID))
+        except Exception:
+            pass
+        self._shell_icon(add)
+
     def _register_icon(self) -> bool:
         if self.stop_event.is_set() or not self.hwnd:
             return False
+        if getattr(self, "_registering", False):
+            return self.available
+        self._registering = True
         try:
-            self.win32gui.Shell_NotifyIcon(self.win32gui.NIM_ADD, self._notify_data())
+            try:
+                self._install_tray_icon()
+            except Exception as exc:
+                self.available = False
+                self.error = str(exc)
+                self.failure_count += 1
+                if self.failure_count == 1 or self.failure_count % 10 == 0:
+                    log_error("system tray registration failed; retry scheduled", exc)
+                return False
             try:
                 self.win32gui.Shell_NotifyIcon(
                     self.win32gui.NIM_SETVERSION,
@@ -128,13 +169,8 @@ class WindowsTrayIcon:
                     logger.info("system tray registered")
                 self.action_queue.put("tray_ready")
             return True
-        except Exception as exc:
-            self.available = False
-            self.error = str(exc)
-            self.failure_count += 1
-            if self.failure_count == 1 or self.failure_count % 10 == 0:
-                log_error("system tray registration failed; retry scheduled", exc)
-            return False
+        finally:
+            self._registering = False
 
     def _schedule_retry(self) -> None:
         if self.stop_event.is_set() or not self.hwnd:
@@ -165,9 +201,10 @@ class WindowsTrayIcon:
         return True
 
     def _on_taskbar_created(self, _hwnd, _msg, _wparam, _lparam):
+        # TaskbarCreated is a broadcast. Shell_NotifyIcon inside that callback
+        # stalls this thread, so tray clicks are lost until Explorer answers.
         self.available = False
-        if not self._register_icon():
-            self._schedule_retry()
+        self._post_retry()
         return True
 
     def _load_icon(self):

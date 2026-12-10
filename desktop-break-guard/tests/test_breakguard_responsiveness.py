@@ -33,6 +33,7 @@ class ResponsiveSaveTests(unittest.TestCase):
         self.addCleanup(app.save_executor.shutdown)
         app.pending_save = app.pending_save_label = None
         app.cancel_break_after_save = False
+        app.queued_click = None
         app.compact_mode = False
         app.last_save_error_at = float("-inf")
         app.exit_after_save = False
@@ -108,6 +109,48 @@ class ResponsiveSaveTests(unittest.TestCase):
         self.assertEqual(app.store.load_session()["session_id"], app.machine.session.session_id)
         self.assertEqual(app.store.pending_count(), 2)
         app.exit_compact_mode.assert_called_once()
+
+    def test_click_during_save_is_replayed_after_the_save(self):
+        app = self.app
+        app.pending_save = (Mock(), None, None, None, None)
+        app.root = Mock()
+        ran = []
+        self.assertTrue(app._defer_click(lambda: ran.append("clicked")))
+        self.assertEqual(ran, [])
+        app.pending_save = None
+        app._replay_deferred_click()
+        app.root.after.assert_called_once()
+        self.assertEqual(app.root.after.call_args.args[0], 0)
+        app.root.after.call_args.args[1]()
+        self.assertEqual(ran, ["clicked"])
+        self.assertIsNone(app.queued_click)
+
+    def test_schedule_repaint_does_not_recreate_tiles(self):
+        from breakguard_view import ViewMixin
+
+        view = ViewMixin()
+        view.width = 428
+        view.canvas = Mock()
+        view.canvas.create_text.return_value = 11
+        view.planner = Mock()
+        view.planner.session = None
+        view.planner.cached_summary.return_value = {
+            "selected_project_id": 1,
+            "study_seconds": 0,
+            "target_minutes": 400,
+            "progress": 0,
+            "day_ended": False,
+            "paused_label": "",
+        }
+        view.config = Mock(available_projects=[{"id": 1, "name": "英语"}])
+        view._schedule_signature = (428, ((1, "英语"),))
+        view._schedule_items = {1: {"surface": 1, "marker": 2, "name": 3, "state": 4}}
+
+        view.draw_schedule(view.planner.cached_summary())
+
+        view.canvas.create_text.assert_not_called()
+        view.canvas.delete.assert_not_called()
+        view.canvas.itemconfigure.assert_called()
 
     def test_tick_does_not_wait_for_session_lock_or_lag_reads(self):
         app = self.app

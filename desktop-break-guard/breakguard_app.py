@@ -50,6 +50,7 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         self.pending_save = None
         self.pending_save_label = None
         self.cancel_break_after_save = False
+        self.queued_click = None
         self.last_save_error_at = float("-inf")
         self.exit_after_save = False
         self.ui_watchdog = UiWatchdog()
@@ -104,6 +105,8 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         self.last_fullscreen_raise = 0.0
         self.last_rollover_check = 0.0
         self.last_lag_check = 0.0
+        self.last_summary_refresh = 0.0
+        self._summary_future = None
         self.activity_guard = RuntimeActivityGuard()
         self.pending_excluded_seconds = 0
 
@@ -128,6 +131,25 @@ class BreakGuardApp(WindowMixin, ViewMixin):
             return False
         self.set_status("正在保存，请稍候")
         return True
+
+    def _defer_click(self, action) -> bool:
+        """Remember the latest click instead of discarding it while a save runs."""
+        if getattr(self, "pending_save", None) is None:
+            return False
+        self.queued_click = action
+        self.set_status("正在保存，完成后会继续这次操作")
+        return True
+
+    def _replay_deferred_click(self) -> None:
+        action = getattr(self, "queued_click", None)
+        self.queued_click = None
+        if action is None:
+            return
+        after = getattr(getattr(self, "root", None), "after", None)
+        if after is None:
+            action()
+            return
+        after(0, action)
 
     def _save(self, operation, on_saved, *, label=None, on_error=None) -> None:
         if self._save_in_progress():
@@ -177,6 +199,7 @@ class BreakGuardApp(WindowMixin, ViewMixin):
             if on_error:
                 on_error()
             self.exit_after_save = False
+            self._replay_deferred_click()
             return
         self.planner.session = planner.session
         self.planner.observed_date = planner.observed_date
@@ -185,6 +208,8 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         on_saved(result)
         if self.exit_after_save:
             self.quit_app()
+            return
+        self._replay_deferred_click()
 
     def project_ids(self) -> list[int]:
         return [int(project["id"]) for project in self.config.available_projects[:12] if int(project.get("id", 0)) > 0]
@@ -194,7 +219,7 @@ class BreakGuardApp(WindowMixin, ViewMixin):
             return {"id": 0, "name": "待分配", "color": "#64748b"}
         return next((project for project in projects if int(project["id"]) == int(project_id)), projects[0])
     def select_current_project(self, project_id: int) -> None:
-        if self._save_in_progress():
+        if self._defer_click(lambda: self.select_current_project(project_id)):
             return
         if self.planner.session:
             self.set_status("课程进行中，结束后再切换当前课程")
@@ -248,7 +273,7 @@ class BreakGuardApp(WindowMixin, ViewMixin):
             self.start_study()
 
     def toggle_segment(self) -> None:
-        if self._save_in_progress():
+        if self._defer_click(self.toggle_segment):
             return
         if not self.planner.session:
             self.set_status("请先开始课程")
@@ -271,7 +296,9 @@ class BreakGuardApp(WindowMixin, ViewMixin):
 
         self._save(persist, saved, label="正在保存分段")
     def start_study(self) -> None:
-        if self._save_in_progress() or self.planner.session:
+        if self.planner.session:
+            return
+        if self._defer_click(self.start_study):
             return
         if self.machine.session:
             self.set_status("请先结束当前休息")
@@ -320,7 +347,9 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         self._save(persist, saved, label="正在保存学习状态")
 
     def finish_study(self, auto: bool = False) -> None:
-        if self._save_in_progress() or not self.planner.session:
+        if not self.planner.session:
+            return
+        if self._defer_click(lambda: self.finish_study(auto)):
             return
         confirmed, duration_override = self._confirm_study_duration(auto)
         if not confirmed:
@@ -386,7 +415,7 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         return completed
 
     def end_day(self) -> None:
-        if self._save_in_progress():
+        if self._defer_click(self.end_day):
             return
         duration_override = None
         if self.planner.session:
@@ -476,6 +505,8 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         )
 
     def reopen_day(self) -> None:
+        if self._defer_click(self.reopen_day):
+            return
         def saved(_):
             self.set_status("今天已重新开启，可以继续学习")
             self.refresh_view_state()
@@ -588,7 +619,9 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         self.set_status("每日学习设置已更新")
         self.refresh_view_state()
     def start_break(self) -> None:
-        if self._save_in_progress() or self.machine.session or self.planner.session:
+        if self.machine.session or self.planner.session:
+            return
+        if self._defer_click(self.start_break):
             return
 
         def persist(_, machine):
@@ -628,7 +661,7 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         )
 
     def meal(self, kind: str) -> None:
-        if self._save_in_progress():
+        if self._defer_click(lambda: self.meal(kind)):
             return
         if self.planner.session or self.machine.session:
             self.set_status("请先结束当前课程或休息，再进入吃饭暂停")
@@ -708,12 +741,13 @@ class BreakGuardApp(WindowMixin, ViewMixin):
         return self.pending_save is None and time.monotonic() - self.last_save_error_at >= 5
 
     def _read_summary(self) -> dict | None:
-        try:
-            with self.store.short_reads(0.25):
-                return self.planner.summary(available_project_ids=self.project_ids())
-        except sqlite3.OperationalError:
-            self.set_status("本地数据库正忙，请再试一次")
+        # Clicks and rollover paints must not open SQLite. A worker publishes
+        # the cached summary; until then the in-memory fallback is enough to
+        # decide which button label to show.
+        cached = getattr(self.planner, "cached_summary", None)
+        if cached is None:
             return None
+        return cached(self.project_ids())
 
     def _session_locked(self) -> bool:
         monitor = getattr(self, "session_monitor", None)
@@ -747,6 +781,9 @@ class BreakGuardApp(WindowMixin, ViewMixin):
                 self.last_rollover_check = now
             self.update_study_state()
             self.update_break_state()
+            if now - getattr(self, "last_summary_refresh", 0) >= 5:
+                self._schedule_summary_refresh(now)
+                self.last_summary_refresh = now
             if self._can_save_automatic() and now - self.last_lag_check >= 15:
                 self._schedule_lag_check(now)
                 self.last_lag_check = now
@@ -755,6 +792,22 @@ class BreakGuardApp(WindowMixin, ViewMixin):
             log_error("timer tick failed", exc)
         if not self.exiting:
             self.root.after(1000, self.tick)
+
+    def _schedule_summary_refresh(self, now: float) -> None:
+        future = getattr(self, "_summary_future", None)
+        if future is not None and not future.done():
+            return
+        self._summary_future = self.save_executor.submit(self._background_publish_summary, now)
+
+    def _background_publish_summary(self, now: float) -> None:
+        try:
+            summary = self.planner.summary(now, available_project_ids=self.project_ids())
+        except Exception as exc:
+            log_error("summary refresh failed", exc)
+            return
+        publish = getattr(self.planner, "publish_summary", None)
+        if publish is not None:
+            publish(summary)
 
     def _schedule_lag_check(self, now: float) -> None:
         if self.machine.session or self.planner.session:

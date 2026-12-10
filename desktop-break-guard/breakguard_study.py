@@ -267,6 +267,16 @@ class StudyPlanner:
         self._display_summary = summary
         return summary
 
+    def cached_summary(self, available_project_ids: list[int] | None = None, now: float | None = None) -> dict:
+        """In-memory paint data. Never opens SQLite."""
+        if self._display_summary is not None:
+            return self._with_live_elapsed(self._display_summary, now)
+        return self._memory_summary(now, available_project_ids)
+
+    def publish_summary(self, summary: dict) -> None:
+        self._display_summary = dict(summary)
+        self._summary_backoff_until = 0.0
+
     def _with_live_elapsed(self, summary: dict, now: float | None) -> dict:
         now = time.time() if now is None else now
         if not self.session or self.session.session_date != summary.get("date"):
